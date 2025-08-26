@@ -1,0 +1,123 @@
+import os
+import subprocess
+from datetime import datetime
+import re
+import shutil
+
+def validate_ip(ip):
+    pattern = r"^\d{1,3}(\.\d{1,3}){3}$"
+    if not re.match(pattern, ip):
+        return False
+    return all(0 <= int(octet) <= 255 for octet in ip.split("."))
+
+def validate_domain(domain):
+    pattern = r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.[A-Za-z]{2,})+$"
+    return re.match(pattern, domain)
+
+def deploy_dns_server():
+    """Automates deployment and configuration of a BIND9 DNS server for production."""
+    
+    print("\n🛠️ Updating package list and installing BIND9 DNS Server...")
+    subprocess.run(["sudo", "apt", "update"], check=True)
+    subprocess.run(["sudo", "apt", "install", "-y", "bind9"], check=True)
+
+    # Collect user inputs
+    while True:
+        domain = input("\n🌐 Enter your registered domain name (e.g., saad.com): ").strip()
+        if validate_domain(domain):
+            break
+        print("❌ Invalid domain format. Try again.")
+
+    while True:
+        website_ip = input("💻 Enter the public IP of your website: ").strip()
+        if validate_ip(website_ip):
+            break
+        print("❌ Invalid IP address. Try again.")
+
+    while True:
+        ns_ip = input("📌 Enter the IP address for the nameserver: ").strip()
+        if validate_ip(ns_ip):
+            break
+        print("❌ Invalid IP address. Try again.")
+
+    # Reverse zone
+    ip_parts = ns_ip.split(".")
+    reverse_zone = ".".join(ip_parts[:3])
+    ns_last_octet = ip_parts[-1]
+    web_last_octet = website_ip.split(".")[-1]
+
+    # Ensure zone directory exists
+    os.makedirs("/etc/bind/zones", exist_ok=True)
+
+    # Backup existing named.conf.local
+    if os.path.exists("/etc/bind/named.conf.local"):
+        shutil.copy("/etc/bind/named.conf.local",
+                    f"/etc/bind/named.conf.local.bak.{datetime.now().strftime('%Y%m%d%H%M%S')}")
+
+    # Configure named.conf.local
+    print("\n📝 Configuring DNS zones...")
+    named_local_config = f"""
+zone "{domain}" {{
+    type master;
+    file "/etc/bind/zones/{domain}.db";
+}};
+zone "{reverse_zone}.in-addr.arpa" {{
+    type master;
+    file "/etc/bind/zones/{reverse_zone}.db";
+}};
+"""
+    with open("/etc/bind/named.conf.local", "a") as f:
+        f.write(named_local_config)
+
+    # Serial number
+    serial = datetime.now().strftime("%Y%m%d01")
+
+    # Forward Zone
+    forward_zone_config = f"""
+$TTL 604800
+@ IN SOA ns1.{domain}. admin.{domain}. (
+    {serial} ; Serial
+    604800 ; Refresh
+    86400 ; Retry
+    2419200 ; Expire
+    604800 ; Negative Cache TTL
+)
+@ IN NS ns1.{domain}.
+ns1 IN A {ns_ip}
+www IN A {website_ip}
+mail IN A {website_ip}
+@ IN MX 10 mail.{domain}.
+"""
+    with open(f"/etc/bind/zones/{domain}.db", "w") as f:
+        f.write(forward_zone_config)
+
+    # Reverse Zone
+    reverse_zone_config = f"""
+$TTL 604800
+@ IN SOA ns1.{domain}. admin.{domain}. (
+    {serial} ; Serial
+    604800 ; Refresh
+    86400 ; Retry
+    2419200 ; Expire
+    604800 ; Negative Cache TTL
+)
+@ IN NS ns1.{domain}.
+{ns_last_octet} IN PTR ns1.{domain}.
+{web_last_octet} IN PTR www.{domain}.
+"""
+    with open(f"/etc/bind/zones/{reverse_zone}.db", "w") as f:
+        f.write(reverse_zone_config)
+
+    # Restart and enable BIND9
+    print("\n🚀 Restarting BIND9 service...")
+    subprocess.run(["sudo", "systemctl", "restart", "bind9"], check=True)
+    print("\n🔄 Enabling BIND9 service on boot...")
+    subprocess.run(["sudo", "systemctl", "enable", "named.service"], check=True)
+
+    print("\n✅ DNS Server installed and configured successfully!")
+    print(f"🔗 Forward zone: /etc/bind/zones/{domain}.db")
+    print(f"🔗 Reverse zone: /etc/bind/zones/{reverse_zone}.db")
+    print("ℹ️ Remember: This server is live. Make sure your firewall allows DNS (UDP/TCP port 53).")
+
+if __name__ == "__main__":
+    deploy_dns_server()
